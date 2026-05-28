@@ -1,0 +1,55 @@
+[package]
+name = "wsexec"
+version = "0.1.0"
+edition = "2024"
+description = "Wayland Security Context Executor via Systemd"
+readme = "README.md"
+repository = "https://github.com/ComixHe/wsexec"
+license = "MIT"
+keywords = ["wayland", "systemd"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1.0.98"
+clap = { version = "4.6.1", features = ["derive", "wrap_help"] }
+nix = { version = "0.31.3", features = ["event", "socket"] }
+thiserror = "2.0.12"
+tokio = { version = "1.52.3", default-features = false, features = [
+    "rt",
+    "macros",
+    "signal",
+    "time",
+] }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+zbus = { version = "5.15.0", default-features = false, features = ["tokio"] }
+
+[profile.dev]
+split-debuginfo = "unpacked"
+incremental = true
+codegen-units = 16
+debug = "limited"
+
+[profile.dbg]
+inherits = "dev"
+debug = "full"
+
+[profile.release]
+opt-level = 3
+debug = "limited"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+rpath = false
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+multiple_crate_versions = { level = "allow", priority = 0 }
