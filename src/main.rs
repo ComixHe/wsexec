@@ -1,9 +1,8 @@
-use anyhow::Result;
+use wsexec::run;
 
-mod cli;
-
-#[tokio::main(name = "wsexec", flavor = "local")]
-async fn main() -> Result<()> {
-    let _cli = cli::parse_args();
-    Ok(())
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("wsexec Error: {err}");
+        std::process::exit(1);
+    }
 }

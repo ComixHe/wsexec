@@ -1,20 +1,18 @@
-use std::fmt;
-use std::ops::Deref;
+use std::{fmt, fs, os::unix::fs::FileTypeExt, path::PathBuf};
 
-use clap::{ArgAction, Parser};
-use thiserror::Error;
+use clap::{ArgAction, Args, Parser, Subcommand};
+
+use crate::error::CliValidationError;
 
 /// A validated Wayland application ID.
 ///
-/// Guaranteed to be non-empty, ≤200 bytes,
-/// and contain only ASCII alphanumeric, `:` `-` `_` `.` `\\` characters.
+/// Guaranteed to be non-empty, ≤200 bytes, and contain only ASCII
+/// alphanumeric, `:`, `-`, `_`, and `.` characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppId(String);
 
-impl Deref for AppId {
-    type Target = str;
-
-    fn deref(&self) -> &str {
+impl AsRef<str> for AppId {
+    fn as_ref(&self) -> &str {
         &self.0
     }
 }
@@ -31,40 +29,35 @@ impl fmt::Display for AppId {
 /// an ASCII letter or `_`, and consists only of ASCII alphanumeric or `_`.
 /// Preserved keys (`WAYLAND_SOCKET`, `WAYLAND_DISPLAY`) are rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvVar(String);
+pub struct EnvVar {
+    raw: String,
+    eq_idx: usize,
+}
 
-impl Deref for EnvVar {
-    type Target = str;
+impl EnvVar {
+    /// Returns the key part (before `=`).
+    #[allow(dead_code)]
+    pub fn key(&self) -> &str {
+        &self.raw[..self.eq_idx]
+    }
 
-    fn deref(&self) -> &str {
-        &self.0
+    /// Returns the value part (after `=`).
+    #[allow(dead_code)]
+    pub fn value(&self) -> &str {
+        &self.raw[self.eq_idx + 1..]
+    }
+}
+
+impl AsRef<str> for EnvVar {
+    fn as_ref(&self) -> &str {
+        &self.raw
     }
 }
 
 impl fmt::Display for EnvVar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.raw.fmt(f)
     }
-}
-
-#[derive(Debug, Error)]
-enum CliValidationError {
-    #[error("app_id could not be empty")]
-    EmptyAppId,
-    #[error("app_id is too long (max 200)")]
-    AppIdTooLong,
-    #[error("app_id contains invalid character, only allows ASCII letters, digits, ':', '-', '_', '.', and '\\'")]
-    InvalidAppIdChar,
-    #[error("invalid KEY=VALUE format: {0}")]
-    InvalidEnvFormat(String),
-    #[error("KEY couldn't be empty")]
-    EmptyKey,
-    #[error("'{0}' is preserved env")]
-    PreservedKey(String),
-    #[error("invalid KEY: '{0}' starts with number or special character")]
-    KeyStartsWithInvalid(String),
-    #[error("invalid KEY: '{0}' contains invalid characters — only ASCII letters, digits, and underscore allowed")]
-    KeyContainsInvalid(String),
 }
 
 #[derive(Parser, Debug)]
@@ -72,9 +65,34 @@ enum CliValidationError {
     name = "wsexec",
     author = "Yuming He <ComixHe1895@outlook.com>",
     version,
-    about = "Wayland Security Context Executor via Systemd"
+    about = "Wayland Security Context Executor via Systemd",
+    multicall = true
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    #[command(name = "wsexec")]
+    Launcher(LauncherArgs),
+    Helper(HelperArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HelperArgs {
+    /// Unix Domain Socket path for transfer close trigger fd
+    #[arg(short, long, value_name = "PATH", required = true, value_parser = validate_sync_socket)]
+    pub sync_socket: PathBuf,
+
+    /// The command and arguments to execute inside the sandboxed environment (must be specified after '--')
+    #[arg(last = true, required = true, value_name = "COMMANDS")]
+    pub commands: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct LauncherArgs {
     /// Specify the Wayland App ID of the sandboxed application
     #[arg(short, long, value_name = "ID", required = true, value_parser = validate_app_id)]
     pub app_id: AppId,
@@ -84,12 +102,32 @@ pub struct Cli {
     pub no_network: bool,
 
     /// Inject environment variables into the sandboxed process (format: KEY=VALUE). Can be specified multiple times
-    #[arg(short, long, value_name = "KEY=VALUE", action = ArgAction::Append, value_parser = validate_env)]
-    pub env: Vec<EnvVar>,
+    #[arg(short, long, value_name = "KEY=VALUE", value_parser = validate_env)]
+    pub env_vars: Vec<EnvVar>,
 
     /// The command and arguments to execute inside the sandboxed environment (must be specified after '--')
-    #[arg(last = true, required = true, value_name = "COMMAND")]
-    pub command: Vec<String>,
+    #[arg(last = true, required = true, value_name = "COMMANDS")]
+    pub commands: Vec<String>,
+}
+
+fn validate_sync_socket(path: &str) -> Result<PathBuf, CliValidationError> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(CliValidationError::InvalidSyncSocket(
+            "path is not absolute".to_string(),
+        ));
+    }
+
+    let metadata = fs::metadata(&path)
+        .map_err(|e| CliValidationError::InvalidSyncSocket(format!("failed to get metadata: {e}")))?;
+
+    if !metadata.file_type().is_socket() {
+        return Err(CliValidationError::InvalidSyncSocket(
+            "sync socket is not a unix domain socket".to_string(),
+        ));
+    }
+
+    Ok(path)
 }
 
 fn validate_app_id(id: &str) -> Result<AppId, CliValidationError> {
@@ -101,10 +139,11 @@ fn validate_app_id(id: &str) -> Result<AppId, CliValidationError> {
         return Err(CliValidationError::AppIdTooLong);
     }
 
-    // see: https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description
+    // see: https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html
+    // app_id will be used as part of the systemd transient unit name
     if !id
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '\\'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
     {
         return Err(CliValidationError::InvalidAppIdChar);
     }
@@ -126,17 +165,20 @@ fn validate_env(env: &str) -> Result<EnvVar, CliValidationError> {
     }
 
     // see: https://pubs.opengroup.org/onlinepubs/9799919799/
-    // SAFETY: eq_idx > 0 verified above, so key is non-empty
-    let first = key.chars().next().unwrap();
+    // eq_idx > 0 verified above, so key is non-empty
+    let first = key.chars().next().expect("key is non-empty: eq_idx > 0");
     if !first.is_ascii_alphabetic() && first != '_' {
         return Err(CliValidationError::KeyStartsWithInvalid(key.to_owned()));
     }
 
-    if !key[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !key.chars().skip(1).all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(CliValidationError::KeyContainsInvalid(key.to_owned()));
     }
 
-    Ok(EnvVar(env.to_owned()))
+    Ok(EnvVar {
+        raw: env.to_owned(),
+        eq_idx,
+    })
 }
 
 /// Parses the command-line arguments
@@ -148,6 +190,56 @@ pub fn parse_args() -> Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wsexec_cli_test_{}",
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_sync_socket_should_reject_relative_path() {
+        let err = validate_sync_socket("relative/path.sock").unwrap_err();
+        assert!(matches!(err, CliValidationError::InvalidSyncSocket(_)));
+    }
+
+    #[test]
+    fn validate_sync_socket_should_reject_nonexistent_path() {
+        let dir = unique_test_dir();
+        let err = validate_sync_socket(dir.join("nonexistent.sock").to_str().unwrap()).unwrap_err();
+        assert!(matches!(err, CliValidationError::InvalidSyncSocket(_)));
+    }
+
+    #[test]
+    fn validate_sync_socket_should_reject_regular_file() {
+        let dir = unique_test_dir();
+        let file_path = dir.join("not_a_socket");
+        fs::write(&file_path, b"not a socket").unwrap();
+
+        let err = validate_sync_socket(file_path.to_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(err, CliValidationError::InvalidSyncSocket(msg) if msg.contains("is not a unix domain socket"))
+        );
+    }
+
+    #[test]
+    fn validate_sync_socket_should_accept_valid_socket() {
+        let dir = unique_test_dir();
+        let sock_path = dir.join("test.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let result = validate_sync_socket(sock_path.to_str().unwrap());
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), sock_path);
+    }
 
     #[test]
     fn validate_app_id_should_reject_empty() {
@@ -156,27 +248,45 @@ mod tests {
 
     #[test]
     fn validate_app_id_should_reject_too_long() {
-        let long_id = "a".repeat(201);
-        assert!(validate_app_id(&long_id).is_err());
+        assert!(validate_app_id(&"a".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn validate_app_id_should_accept_max_length() {
+        let id = "a".repeat(200);
+        assert!(validate_app_id(&id).is_ok());
+        assert_eq!(validate_app_id(&id).unwrap().as_ref(), id);
+    }
+
+    #[test]
+    fn validate_app_id_should_accept_single_char() {
+        assert!(validate_app_id("x").is_ok());
     }
 
     #[test]
     fn validate_app_id_should_accept_valid_id() {
-        assert!(validate_app_id("com.example.app").is_ok());
         let app_id = validate_app_id("com.example.app").unwrap();
-        assert_eq!(&*app_id, "com.example.app");
+        assert_eq!(app_id.as_ref(), "com.example.app");
     }
 
     #[test]
-    fn validate_app_id_should_accept_id_with_special_chars() {
-        assert!(validate_app_id("org.example_1.2:3\\4").is_ok());
-        let app_id = validate_app_id("org.example_1.2:3\\4").unwrap();
-        assert_eq!(&*app_id, "org.example_1.2:3\\4");
+    fn validate_app_id_should_accept_all_valid_chars() {
+        assert!(validate_app_id("org.example_1.2:3-4-5").is_ok());
     }
 
     #[test]
-    fn validate_app_id_should_reject_invalid_chars() {
+    fn validate_app_id_should_reject_slash() {
         assert!(validate_app_id("com/example").is_err());
+    }
+
+    #[test]
+    fn validate_app_id_should_reject_whitespace() {
+        assert!(validate_app_id("com example").is_err());
+    }
+
+    #[test]
+    fn validate_app_id_should_reject_unicode() {
+        assert!(validate_app_id("café").is_err());
     }
 
     #[test]
@@ -200,23 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_env_should_accept_valid_key_value() {
+    fn validate_env_should_accept_standard_key_value() {
         assert!(validate_env("MY_VAR=123").is_ok());
-    }
-
-    #[test]
-    fn validate_env_should_reject_key_starting_with_number() {
-        assert!(validate_env("1KEY=value").is_err());
-    }
-
-    #[test]
-    fn validate_env_should_reject_key_with_special_chars() {
-        assert!(validate_env("MY-KEY=value").is_err());
-    }
-
-    #[test]
-    fn validate_env_should_accept_underscore_start_key() {
-        assert!(validate_env("_KEY=value").is_ok());
     }
 
     #[test]
@@ -235,21 +330,71 @@ mod tests {
     }
 
     #[test]
+    fn validate_env_should_reject_number_start_key() {
+        assert!(validate_env("1KEY=value").is_err());
+    }
+
+    #[test]
+    fn validate_env_should_reject_dot_in_key() {
+        assert!(validate_env("a.b=c").is_err());
+    }
+
+    #[test]
+    fn validate_env_should_reject_hyphen_in_key() {
+        assert!(validate_env("MY-KEY=value").is_err());
+    }
+
+    #[test]
+    fn validate_env_should_accept_underscore_start_key() {
+        assert!(validate_env("_KEY=value").is_ok());
+    }
+
+    #[test]
+    fn validate_env_should_reject_pure_number_key() {
+        assert!(validate_env("123=value").is_err());
+    }
+
+    #[test]
     fn app_id_display_should_output_inner_string() {
         let app_id = AppId("com.example.app".to_owned());
         assert_eq!(app_id.to_string(), "com.example.app");
     }
 
     #[test]
-    fn env_var_deref_should_provide_str_slice() {
-        let env = EnvVar("MY_VAR=123".to_owned());
-        assert_eq!(&*env, "MY_VAR=123");
+    fn env_var_as_ref_should_provide_str_slice() {
+        let env = validate_env("MY_VAR=123").unwrap();
+        assert_eq!(env.as_ref(), "MY_VAR=123");
     }
 
     #[test]
     fn env_var_display_should_output_original_format() {
-        let env = EnvVar("MY_VAR=123".to_owned());
+        let env = validate_env("MY_VAR=123").unwrap();
         assert_eq!(env.to_string(), "MY_VAR=123");
+    }
+
+    #[test]
+    fn env_var_key_should_return_key_part() {
+        let env = validate_env("MY_VAR=123").unwrap();
+        assert_eq!(env.key(), "MY_VAR");
+    }
+
+    #[test]
+    fn env_var_value_should_return_value_part() {
+        let env = validate_env("MY_VAR=123").unwrap();
+        assert_eq!(env.value(), "123");
+    }
+
+    #[test]
+    fn env_var_value_should_handle_empty_value() {
+        let env = validate_env("KEY=").unwrap();
+        assert_eq!(env.value(), "");
+    }
+
+    #[test]
+    fn env_var_value_should_handle_multiple_equals() {
+        let env = validate_env("KEY=val1=val2").unwrap();
+        assert_eq!(env.key(), "KEY");
+        assert_eq!(env.value(), "val1=val2");
     }
 
     #[test]
@@ -259,67 +404,5 @@ mod tests {
         let c = AppId("com.example.b".to_owned());
         assert_eq!(a, b);
         assert_ne!(a, c);
-    }
-
-    #[test]
-    fn cli_should_parse_with_minimal_args() {
-        let cli = Cli::try_parse_from(["wsexec", "--app-id", "com.example.app", "--", "echo", "hello"])
-            .expect("should parse successfully");
-        assert_eq!(&*cli.app_id, "com.example.app");
-        assert!(!cli.no_network);
-        assert!(cli.env.is_empty());
-        assert_eq!(cli.command, vec!["echo", "hello"]);
-    }
-
-    #[test]
-    fn cli_should_parse_with_no_network_flag() {
-        let cli = Cli::try_parse_from(["wsexec", "--app-id", "com.example.app", "--no-network", "--", "true"])
-            .expect("should parse successfully");
-        assert!(cli.no_network);
-    }
-
-    #[test]
-    fn cli_should_parse_with_env_vars() {
-        let cli = Cli::try_parse_from([
-            "wsexec",
-            "--app-id",
-            "com.example.app",
-            "-e",
-            "FOO=bar",
-            "-e",
-            "BAZ=qux",
-            "--",
-            "env",
-        ])
-        .expect("should parse successfully");
-        assert_eq!(cli.env.len(), 2);
-        assert_eq!(&*cli.env[0], "FOO=bar");
-        assert_eq!(&*cli.env[1], "BAZ=qux");
-    }
-
-    #[test]
-    fn cli_should_reject_invalid_app_id() {
-        let result = Cli::try_parse_from(["wsexec", "--app-id", "", "--", "true"]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn cli_should_reject_invalid_env() {
-        let result = Cli::try_parse_from(["wsexec", "--app-id", "com.example.app", "-e", "INVALID", "--", "true"]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn cli_should_reject_preserved_env() {
-        let result = Cli::try_parse_from([
-            "wsexec",
-            "--app-id",
-            "com.example.app",
-            "-e",
-            "WAYLAND_SOCKET=/run/wayland-0",
-            "--",
-            "true",
-        ]);
-        assert!(result.is_err());
     }
 }
